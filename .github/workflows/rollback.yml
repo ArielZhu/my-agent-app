@@ -1,0 +1,306 @@
+name: 🔄 Emergency Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      rollback_type:
+        description: 'Rollback type'
+        required: true
+        type: choice
+        options:
+          - ota
+          - build
+          - git
+      environment:
+        description: 'Environment'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      target:
+        description: 'Target (version/build-id/commit-hash)'
+        required: true
+        type: string
+      reason:
+        description: 'Rollback reason'
+        required: true
+        type: string
+      emergency:
+        description: 'Emergency rollback (skip confirmations)'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  NODE_VERSION: '20.x'
+  PNPM_VERSION: '9'
+
+jobs:
+  validate:
+    name: 🔍 Validate Rollback Request
+    runs-on: ubuntu-latest
+    outputs:
+      approved: ${{ steps.validation.outputs.approved }}
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+
+      - name: 🔍 Validate inputs
+        id: validation
+        run: |
+          echo "Validating rollback request..."
+          echo "Type: ${{ github.event.inputs.rollback_type }}"
+          echo "Environment: ${{ github.event.inputs.environment }}"
+          echo "Target: ${{ github.event.inputs.target }}"
+          echo "Reason: ${{ github.event.inputs.reason }}"
+          echo "Emergency: ${{ github.event.inputs.emergency }}"
+
+          # Validate environment for production
+          if [[ "${{ github.event.inputs.environment }}" == "production" && "${{ github.event.inputs.emergency }}" != "true" ]]; then
+            echo "Production rollback requires emergency flag"
+            exit 1
+          fi
+
+          echo "approved=true" >> $GITHUB_OUTPUT
+
+      - name: 📢 飞书群通知 - 回滚请求
+        run: |
+          curl -X POST "${{ secrets.FEISHU_WEBHOOK }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "msg_type": "interactive",
+              "card": {
+                "config": {
+                  "wide_screen_mode": true
+                },
+                "header": {
+                  "title": {
+                    "tag": "text", 
+                    "content": "🚨 回滚请求 - ${{ github.repository }}"
+                  },
+                  "template": "orange"
+                },
+                "elements": [
+                  {
+                    "tag": "div",
+                    "fields": [
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**回滚类型:** ${{ github.event.inputs.rollback_type }}"
+                        }
+                      },
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**环境:** ${{ github.event.inputs.environment }}"
+                        }
+                      },
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md", 
+                          "content": "**目标版本:** ${{ github.event.inputs.target }}"
+                        }
+                      },
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**紧急回滚:** ${{ github.event.inputs.emergency }}"
+                        }
+                      },
+                      {
+                        "is_short": false,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**回滚原因:** ${{ github.event.inputs.reason }}"
+                        }
+                      },
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**请求人:** ${{ github.actor }}"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }'
+
+  execute_rollback:
+    name: 🔄 Execute Rollback
+    runs-on: ubuntu-latest
+    needs: validate
+    if: needs.validate.outputs.approved == 'true'
+    environment: ${{ github.event.inputs.environment }}
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🏗 Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: 🏗 Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: 🏗 Setup EAS
+        uses: expo/expo-github-action@v8
+        with:
+          expo-version: latest
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: 📦 Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: 🔄 Execute rollback
+        run: |
+          chmod +x scripts/rollback.sh
+
+          if [[ "${{ github.event.inputs.emergency }}" == "true" ]]; then
+            FORCE_FLAG="--force"
+          else
+            FORCE_FLAG=""
+          fi
+
+          case "${{ github.event.inputs.rollback_type }}" in
+            ota)
+              ./scripts/rollback.sh ota "${{ github.event.inputs.environment }}" "${{ github.event.inputs.target }}" $FORCE_FLAG
+              ;;
+            build)
+              ./scripts/rollback.sh build "${{ github.event.inputs.environment }}" "${{ github.event.inputs.target }}" $FORCE_FLAG
+              ;;
+            git)
+              ./scripts/rollback.sh git "${{ github.event.inputs.target }}" $FORCE_FLAG
+              ;;
+          esac
+
+      - name: 📊 Generate rollback report
+        run: |
+          echo "## 🔄 Rollback Executed" >> $GITHUB_STEP_SUMMARY
+          echo "- **Type**: ${{ github.event.inputs.rollback_type }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Target**: ${{ github.event.inputs.target }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Reason**: ${{ github.event.inputs.reason }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Executed by**: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Time**: $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "- **Emergency**: ${{ github.event.inputs.emergency }}" >> $GITHUB_STEP_SUMMARY
+
+      - name: 📱 成功通知
+        if: success()
+        run: |
+          curl -X POST "${{ secrets.FEISHU_WEBHOOK }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "msg_type": "interactive",
+              "card": {
+                "config": {
+                  "wide_screen_mode": true
+                },
+                "header": {
+                  "title": {
+                    "tag": "text",
+                    "content": "✅ 回滚成功 - ${{ github.repository }}"
+                  },
+                  "template": "green"
+                },
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "lark_md",
+                      "content": "回滚操作已成功完成，系统已恢复到指定版本。"
+                    }
+                  }
+                ]
+              }
+            }'
+
+      - name: 📱 失败通知
+        if: failure()
+        run: |
+          curl -X POST "${{ secrets.FEISHU_WEBHOOK }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "msg_type": "interactive",
+              "card": {
+                "config": {
+                  "wide_screen_mode": true
+                },
+                "header": {
+                  "title": {
+                    "tag": "text",
+                    "content": "❌ 回滚失败 - ${{ github.repository }}"
+                  },
+                  "template": "red"
+                },
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "lark_md",
+                      "content": "**紧急：** 回滚失败，需要手动干预！请立即检查系统状态。"
+                    }
+                  }
+                ]
+              }
+            }'
+
+  post_rollback:
+    name: 📊 Post-Rollback Monitoring
+    runs-on: ubuntu-latest
+    needs: execute_rollback
+    if: success()
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+
+      - name: 📊 Create monitoring issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Post-Rollback Monitoring: ${{ github.event.inputs.environment }}`,
+              body: `
+            ## Rollback Monitoring Checklist
+
+            **Rollback Details:**
+            - Type: ${{ github.event.inputs.rollback_type }}
+            - Environment: ${{ github.event.inputs.environment }}
+            - Target: ${{ github.event.inputs.target }}
+            - Reason: ${{ github.event.inputs.reason }}
+            - Executed: ${new Date().toISOString()}
+
+            **Monitoring Tasks:**
+            - [ ] Verify app functionality (30 min)
+            - [ ] Check crash reports (2 hours)
+            - [ ] Monitor user feedback (24 hours)
+            - [ ] Performance metrics review (24 hours)
+            - [ ] User engagement metrics (48 hours)
+
+            **Next Steps:**
+            - [ ] Root cause analysis
+            - [ ] Fix development
+            - [ ] Testing plan
+            - [ ] Re-deployment strategy
+
+            ---
+            Auto-generated by rollback workflow
+            `,
+              labels: ['rollback', 'monitoring', '${{ github.event.inputs.environment }}']
+            })

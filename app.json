@@ -9,14 +9,16 @@
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.anonymous.my-agent-app"
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#ffffff"
       },
-      "edgeToEdgeEnabled": true
+      "edgeToEdgeEnabled": true,
+      "package": "com.anonymous.myagentapp"
     },
     "web": {
       "bundler": "metro",
@@ -33,10 +35,29 @@
           "resizeMode": "contain",
           "backgroundColor": "#ffffff"
         }
+      ],
+      [
+        "expo-updates",
+        {
+          "username": "your-expo-username"
+        }
       ]
     ],
+    "updates": {
+      "url": "https://u.expo.dev/df81b23b-4f18-4120-b267-b3c29eab6c7a"
+    },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
     "experiments": {
       "typedRoutes": true
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "df81b23b-4f18-4120-b267-b3c29eab6c7a"
+      },
+      "releaseChannel": "development"
     }
   }
 }

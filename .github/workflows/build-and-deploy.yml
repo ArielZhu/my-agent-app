@@ -1,0 +1,437 @@
+name: 🚀 CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, 'release/**', 'hotfix/**']
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+      platform:
+        description: 'Build platform'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - ios
+          - android
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'preview'
+        type: choice
+        options:
+          - development
+          - preview
+          - production
+
+env:
+  NODE_VERSION: '20.x'
+  PNPM_VERSION: '9'
+  EXPO_CACHE_DIR: ~/.expo
+  EAS_BUILD_RUNNER_FINGERPRINT: ${{ github.sha }}
+
+jobs:
+  # 环境检测和变量设置
+  setup:
+    name: 🔧 Environment Setup
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      should_build: ${{ steps.env.outputs.should_build }}
+      should_deploy: ${{ steps.env.outputs.should_deploy }}
+      should_submit: ${{ steps.env.outputs.should_submit }}
+      build_profile: ${{ steps.env.outputs.build_profile }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🎯 Determine environment
+        id: env
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "should_deploy=true" >> $GITHUB_OUTPUT
+            echo "should_submit=${{ github.event.inputs.environment == 'production' }}" >> $GITHUB_OUTPUT
+            echo "build_profile=${{ github.event.inputs.build_type }}" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+            echo "environment=production" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "should_deploy=true" >> $GITHUB_OUTPUT
+            echo "should_submit=true" >> $GITHUB_OUTPUT
+            echo "build_profile=production" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
+            echo "environment=staging" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "should_deploy=true" >> $GITHUB_OUTPUT
+            echo "should_submit=false" >> $GITHUB_OUTPUT
+            echo "build_profile=preview" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.ref }}" == refs/heads/release/* ]]; then
+            echo "environment=staging" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "should_deploy=true" >> $GITHUB_OUTPUT
+            echo "should_submit=false" >> $GITHUB_OUTPUT
+            echo "build_profile=preview" >> $GITHUB_OUTPUT
+          else
+            echo "environment=development" >> $GITHUB_OUTPUT
+            echo "should_build=false" >> $GITHUB_OUTPUT
+            echo "should_deploy=false" >> $GITHUB_OUTPUT
+            echo "should_submit=false" >> $GITHUB_OUTPUT
+            echo "build_profile=development" >> $GITHUB_OUTPUT
+          fi
+
+      - name: 📝 Generate version
+        id: version
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          else
+            echo "version=$(date +'%Y.%m.%d')-${GITHUB_SHA:0:7}" >> $GITHUB_OUTPUT
+          fi
+
+  # 安全检查
+  security:
+    name: 🔒 Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+
+      - name: 🏗 Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: 🏗 Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: 📦 Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: 🔍 Security audit
+        run: pnpm audit --audit-level moderate
+
+      - name: 📊 License check
+        run: pnpm run license-check || echo "License check not configured"
+
+  # 代码质量和测试
+  quality:
+    name: 📝 Code Quality & Testing
+    runs-on: ubuntu-latest
+    needs: [security]
+    strategy:
+      matrix:
+        node-version: ['18.x', '20.x']
+    steps:
+      - name: � Setup repo
+        uses: actions/checkout@v4
+
+      - name: 🏗 Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: 🏗 Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: 📦 Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: 🎨 Code formatting
+        run: pnpm run format:check || (echo "Code formatting issues found" && exit 1)
+
+      - name: 🔍 Lint
+        run: pnpm run lint
+
+      - name: 🏗 Type check
+        run: pnpm run type-check
+
+      - name: 🧪 Unit tests
+        run: pnpm run test:coverage
+
+      - name: 📊 Upload coverage
+        uses: codecov/codecov-action@v3
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: true
+
+  # EAS构建
+  build:
+    name: 🔨 EAS Build
+    runs-on: ubuntu-latest
+    needs: [setup, quality]
+    if: needs.setup.outputs.should_build == 'true'
+    strategy:
+      matrix:
+        platform: [ios, android]
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+
+      - name: 🏗 Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: 🏗 Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: 🏗 Setup EAS
+        uses: expo/expo-github-action@v8
+        with:
+          expo-version: latest
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: 📦 Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: ⚡ Restore EAS build cache
+        uses: actions/cache@v3
+        with:
+          path: ${{ env.EXPO_CACHE_DIR }}
+          key: ${{ runner.os }}-expo-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-expo-
+
+      - name: 🔨 Build ${{ matrix.platform }}
+        run: |
+          eas build \
+            --platform ${{ matrix.platform }} \
+            --profile ${{ needs.setup.outputs.build_profile }} \
+            --non-interactive \
+            --wait \
+            --clear-cache
+
+      - name: 📱 Upload build artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: build-${{ matrix.platform }}-${{ needs.setup.outputs.environment }}
+          path: |
+            build-artifacts/
+            build-logs/
+
+  # 部署和热更新
+  deploy:
+    name: 🚀 Deploy & OTA Update
+    runs-on: ubuntu-latest
+    needs: [setup, build]
+    if: needs.setup.outputs.should_deploy == 'true'
+    environment: ${{ needs.setup.outputs.environment }}
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+
+      - name: 🏗 Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: 🏗 Setup EAS
+        uses: expo/expo-github-action@v8
+        with:
+          expo-version: latest
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: 📦 Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: � Publish OTA update
+        run: |
+          BRANCH="${{ needs.setup.outputs.environment }}"
+          MESSAGE="Deploy ${{ needs.setup.outputs.version }} to ${{ needs.setup.outputs.environment }}"
+
+          eas update \
+            --branch $BRANCH \
+            --message "$MESSAGE" \
+            --non-interactive
+
+      - name: � Generate deployment report
+        run: |
+          echo "## 🚀 Deployment Report" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: ${{ needs.setup.outputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Version**: ${{ needs.setup.outputs.version }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Build Profile**: ${{ needs.setup.outputs.build_profile }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deployed at**: $(date -u)" >> $GITHUB_STEP_SUMMARY
+
+  # 应用商店提交
+  submit:
+    name: 📱 Submit to Stores
+    runs-on: ubuntu-latest
+    needs: [setup, deploy]
+    if: needs.setup.outputs.should_submit == 'true'
+    environment: production-store
+    steps:
+      - name: 🏗 Setup repo
+        uses: actions/checkout@v4
+
+      - name: 🏗 Setup EAS
+        uses: expo/expo-github-action@v8
+        with:
+          expo-version: latest
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: � Submit to App Store
+        run: |
+          eas submit \
+            --platform ios \
+            --profile production \
+            --non-interactive \
+            --wait
+        env:
+          EXPO_APPLE_ID: ${{ secrets.EXPO_APPLE_ID }}
+          EXPO_APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.EXPO_APPLE_APP_SPECIFIC_PASSWORD }}
+
+      - name: 🤖 Submit to Google Play
+        run: |
+          eas submit \
+            --platform android \
+            --profile production \
+            --non-interactive \
+            --wait
+        env:
+          EXPO_ANDROID_KEYSTORE_PATH: ${{ secrets.EXPO_ANDROID_KEYSTORE_PATH }}
+          EXPO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.EXPO_ANDROID_KEYSTORE_PASSWORD }}
+          EXPO_ANDROID_KEY_PASSWORD: ${{ secrets.EXPO_ANDROID_KEY_PASSWORD }}
+
+  # 通知
+  notify:
+    name: � Notifications
+    runs-on: ubuntu-latest
+    needs: [setup, deploy, submit]
+    if: always()
+    steps:
+      - name: 📱 飞书群通知
+        if: always()
+        run: |
+          # 构建通知消息
+          if [ "${{ job.status }}" == "success" ]; then
+            STATUS_EMOJI="✅"
+            STATUS_TEXT="构建成功"
+            COLOR="green"
+          else
+            STATUS_EMOJI="❌"
+            STATUS_TEXT="构建失败"  
+            COLOR="red"
+          fi
+
+          # 发送飞书通知
+          curl -X POST "${{ secrets.FEISHU_WEBHOOK }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "msg_type": "interactive",
+              "card": {
+                "config": {
+                  "wide_screen_mode": true
+                },
+                "header": {
+                  "title": {
+                    "tag": "text",
+                    "content": "'$STATUS_EMOJI' '$STATUS_TEXT' - ${{ github.repository }}"
+                  },
+                  "template": "'$COLOR'"
+                },
+                "elements": [
+                  {
+                    "tag": "div",
+                    "fields": [
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**分支:** ${{ github.ref_name }}"
+                        }
+                      },
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md", 
+                          "content": "**提交者:** ${{ github.actor }}"
+                        }
+                      },
+                      {
+                        "is_short": false,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**提交信息:** ${{ github.event.head_commit.message }}"
+                        }
+                      },
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**提交哈希:** `${{ github.sha }}`"
+                        }
+                      },
+                      {
+                        "is_short": true,
+                        "text": {
+                          "tag": "lark_md",
+                          "content": "**工作流:** ${{ github.workflow }}"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "action",
+                    "actions": [
+                      {
+                        "tag": "button",
+                        "text": {
+                          "tag": "text",
+                          "content": "查看详情"
+                        },
+                        "type": "primary",
+                        "url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }'
+
+      - name: 📧 Email notification
+        if: failure()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: 587
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: '❌ Build Failed: ${{ github.repository }}'
+          body: |
+            Build failed for commit ${{ github.sha }}
+
+            Workflow: ${{ github.workflow }}
+            Branch: ${{ github.ref }}
+            Actor: ${{ github.actor }}
+
+            Check the logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          to: ${{ secrets.NOTIFICATION_EMAIL }}
